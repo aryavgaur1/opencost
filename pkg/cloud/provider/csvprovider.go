@@ -482,5 +482,20 @@ func (c *CSVProvider) Regions() []string {
 }
 
 func (c *CSVProvider) PricingSourceSummary() interface{} {
-	return c.Pricing
+	c.DownloadPricingDataLock.RLock()
+	defer c.DownloadPricingDataLock.RUnlock()
+
+	if c.Pricing == nil {
+		return map[string]*price(nil)
+	}
+	pricing := make(map[string]*price, len(c.Pricing))
+	for key, value := range c.Pricing {
+		if value == nil {
+			pricing[key] = nil
+			continue
+		}
+		record := *value
+		pricing[key] = &record
+	}
+	return pricing
 }

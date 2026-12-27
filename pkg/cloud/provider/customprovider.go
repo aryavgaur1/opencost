@@ -65,7 +65,26 @@ type customPVKey struct {
 // The summary represents what was _parsed_ from the pricing source, not what
 // was returned from the relevant API.
 func (cp *CustomProvider) PricingSourceSummary() interface{} {
-	return cp.Pricing
+	return cp.pricingSnapshot()
+}
+
+func (cp *CustomProvider) pricingSnapshot() map[string]*NodePrice {
+	cp.DownloadPricingDataLock.RLock()
+	defer cp.DownloadPricingDataLock.RUnlock()
+
+	if cp.Pricing == nil {
+		return nil
+	}
+	pricing := make(map[string]*NodePrice, len(cp.Pricing))
+	for key, value := range cp.Pricing {
+		if value == nil {
+			pricing[key] = nil
+			continue
+		}
+		record := *value
+		pricing[key] = &record
+	}
+	return pricing
 }
 
 type customProviderKey struct {
@@ -194,10 +213,7 @@ func (cp *CustomProvider) RefreshCustomPricing() error {
 }
 
 func (cp *CustomProvider) AllNodePricing() (interface{}, error) {
-	cp.DownloadPricingDataLock.RLock()
-	defer cp.DownloadPricingDataLock.RUnlock()
-
-	return cp.Pricing, nil
+	return cp.pricingSnapshot(), nil
 }
 
 func (cp *CustomProvider) NodePricing(key models.Key) (*models.Node, models.PricingMetadata, error) {
