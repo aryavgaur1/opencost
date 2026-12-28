@@ -1,143 +1,98 @@
 package nodestats
 
 import (
-	"context"
-	"crypto/tls"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/opencost/opencost/core/pkg/clustercache"
-	"github.com/opencost/opencost/core/pkg/kubeconfig"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/rest"
 )
 
-func TestNodeSummaryLive(t *testing.T) {
-	// this requires a live kubernetes cluster, and is used to test live functionality
-	// we can comment the skip if we integrate a k8s sim or a mock server in the future
-	t.Skip("Skipping live test for node summary client")
-
-	client, err := kubeconfig.LoadKubeClient("")
-	if err != nil {
-		t.Fatalf("failed to load kube client: %v", err)
+func TestNodeSummary(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantError bool
+	}{
+		{name: "success", status: http.StatusOK, body: `{"node":{"nodeName":"node-b","cpu":{"usageNanoCores":200}}}`},
+		{name: "HTTP error", status: http.StatusInternalServerError, body: `server error`, wantError: true},
+		{name: "invalid JSON", status: http.StatusOK, body: `{`, wantError: true},
 	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				if req.Method != http.MethodGet {
+					t.Errorf("unexpected request method: %s", req.Method)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch req.URL.Path {
+				case "/api/v1/nodes/node-a/proxy/stats/summary":
+					fmt.Fprint(w, `{"node":{"nodeName":"node-a","cpu":{"usageNanoCores":100}}}`)
+				case "/api/v1/nodes/node-b/proxy/stats/summary":
+					w.WriteHeader(c.status)
+					fmt.Fprint(w, c.body)
+				default:
+					t.Errorf("unexpected request path: %s", req.URL.Path)
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
 
-	clusterConfig, err := kubeconfig.LoadKubeconfig("")
-	if err != nil {
-		t.Fatalf("failed to load kubeconfig: %v", err)
+			cache := &clustercache.MockClusterCache{Nodes: []*clustercache.Node{
+				{Name: "node-a", Status: v1.NodeStatus{Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}}},
+				{Name: "node-b", Status: v1.NodeStatus{Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}}}},
+				{Name: "no-ready-condition"},
+			}}
+			transport := &http.Transport{}
+			defer transport.CloseIdleConnections()
+			config := NewNodeClientConfig("cluster-one", 2, transport, "", "", NodeClientProxyConfig{
+				ForceKubeProxy: true,
+				LocalProxy:     server.URL,
+			})
+			client := NewNodeStatsSummaryClient(cache, config, &rest.Config{Host: server.URL})
+			summaries, err := client.GetNodeData()
+			if (err != nil) != c.wantError {
+				t.Fatalf("GetNodeData() error = %v, want error: %t", err, c.wantError)
+			}
+			if got := requests.Load(); got != 2 {
+				t.Errorf("got %d requests, want 2", got)
+			}
+			want := map[string]uint64{"node-a": 100}
+			if !c.wantError {
+				want["node-b"] = 200
+			}
+			if len(summaries) != len(want) {
+				t.Errorf("got %d summaries, want %d", len(summaries), len(want))
+			}
+			seen := make(map[string]bool)
+			for _, summary := range summaries {
+				if summary == nil {
+					t.Error("received a nil summary")
+					continue
+				}
+				name := summary.Node.NodeName
+				cpu, ok := want[name]
+				if !ok || seen[name] {
+					t.Errorf("unexpected or duplicate summary for %q", name)
+					continue
+				}
+				seen[name] = true
+				if summary.Node.CPU == nil || summary.Node.CPU.UsageNanoCores == nil || *summary.Node.CPU.UsageNanoCores != cpu {
+					t.Errorf("unexpected CPU summary for %q: %+v", name, summary.Node.CPU)
+				}
+			}
+			for name := range want {
+				if !seen[name] {
+					t.Errorf("missing summary for %q", name)
+				}
+			}
+		})
 	}
-
-	cache := NewTestClusterCache(client)
-
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		},
-	}
-
-	config := NewNodeClientConfig("cluster-one", 10, transport, "", "", NodeClientProxyConfig{
-		ForceKubeProxy: true,
-		LocalProxy:     "http://localhost:8080",
-	})
-
-	statsClient := NewNodeStatsSummaryClient(cache, config, clusterConfig)
-
-	summary, err := statsClient.GetNodeData()
-	if err != nil {
-		t.Fatalf("failed to get node data: %v", err)
-	}
-
-	for _, s := range summary {
-		if s == nil {
-			t.Error("received nil summary data")
-			continue
-		}
-		t.Logf("Node Summary: %+v", s)
-	}
-}
-
-type NodesOnlyClusterCache struct {
-	clusterUID string
-	k8sClient  kubernetes.Interface
-}
-
-func NewTestClusterCache(k8sClient kubernetes.Interface) *NodesOnlyClusterCache {
-	return &NodesOnlyClusterCache{
-		k8sClient: k8sClient,
-	}
-}
-
-// Run starts the watcher processes
-func (tcc *NodesOnlyClusterCache) Run() {}
-
-// Stops the watcher processes
-func (tcc *NodesOnlyClusterCache) Stop() {}
-
-// GetAllNamespaces returns all the cached namespaces
-func (tcc *NodesOnlyClusterCache) GetAllNamespaces() []*clustercache.Namespace { return nil }
-
-// GetAllNodes returns all the cached nodes
-func (tcc *NodesOnlyClusterCache) GetAllNodes() []*clustercache.Node {
-	nodes, err := tcc.k8sClient.CoreV1().Nodes().List(context.Background(), v1.ListOptions{})
-	if err != nil {
-		return nil
-	}
-
-	var nodeList []*clustercache.Node
-	for _, n := range nodes.Items {
-		nodeList = append(nodeList, clustercache.TransformNode(&n))
-	}
-	return nodeList
-}
-
-// GetAllPods returns all the cached pods
-func (tcc *NodesOnlyClusterCache) GetAllPods() []*clustercache.Pod { return nil }
-
-// GetAllServices returns all the cached services
-func (tcc *NodesOnlyClusterCache) GetAllServices() []*clustercache.Service { return nil }
-
-// GetAllDaemonSets returns all the cached DaemonSets
-func (tcc *NodesOnlyClusterCache) GetAllDaemonSets() []*clustercache.DaemonSet { return nil }
-
-// GetAllDeployments returns all the cached deployments
-func (tcc *NodesOnlyClusterCache) GetAllDeployments() []*clustercache.Deployment { return nil }
-
-// GetAllStatfulSets returns all the cached StatefulSets
-func (tcc *NodesOnlyClusterCache) GetAllStatefulSets() []*clustercache.StatefulSet { return nil }
-
-// GetAllReplicaSets returns all the cached ReplicaSets
-func (tcc *NodesOnlyClusterCache) GetAllReplicaSets() []*clustercache.ReplicaSet { return nil }
-
-// GetAllPersistentVolumes returns all the cached persistent volumes
-func (tcc *NodesOnlyClusterCache) GetAllPersistentVolumes() []*clustercache.PersistentVolume {
-	return nil
-}
-
-// GetAllPersistentVolumeClaims returns all the cached persistent volume claims
-func (tcc *NodesOnlyClusterCache) GetAllPersistentVolumeClaims() []*clustercache.PersistentVolumeClaim {
-	return nil
-}
-
-// GetAllStorageClasses returns all the cached storage classes
-func (tcc *NodesOnlyClusterCache) GetAllStorageClasses() []*clustercache.StorageClass { return nil }
-
-// GetAllJobs returns all the cached jobs
-func (tcc *NodesOnlyClusterCache) GetAllJobs() []*clustercache.Job { return nil }
-
-// GetAllJobs returns all the cached cronjobs
-func (tcc *NodesOnlyClusterCache) GetAllCronJobs() []*clustercache.CronJob { return nil }
-
-// GetAllPodDisruptionBudgets returns all cached pod disruption budgets
-func (tcc *NodesOnlyClusterCache) GetAllPodDisruptionBudgets() []*clustercache.PodDisruptionBudget {
-	return nil
-}
-
-// GetAllReplicationControllers returns all cached replication controllers
-func (tcc *NodesOnlyClusterCache) GetAllReplicationControllers() []*clustercache.ReplicationController {
-	return nil
-}
-
-func (tcc *NodesOnlyClusterCache) GetAllResourceQuotas() []*clustercache.ResourceQuota {
-	return nil
 }
