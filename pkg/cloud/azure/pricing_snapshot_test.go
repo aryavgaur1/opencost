@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	cloudhttp "github.com/opencost/opencost/pkg/cloud/httputil"
 	"github.com/opencost/opencost/pkg/cloud/models"
@@ -216,17 +218,28 @@ func TestAzurePricingConcurrentReadersAndRefresh(t *testing.T) {
 }
 
 func TestAzureRetailPricingConcurrentCacheMisses(t *testing.T) {
+	const workers = 8
 	p := azureSnapshotFixture()
 	p.Pricing = nil
 	client := cloudhttp.BoundedClient()
 	original := client.Transport
 	t.Cleanup(func() { client.Transport = original })
+	var requests atomic.Int32
+	ready := make(chan struct{})
 	client.Transport = azurePricingTransport(func(*http.Request) (*http.Response, error) {
+		if requests.Add(1) == workers {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("timed out waiting for concurrent retail requests")
+		}
 		return azureRetailResponse(), nil
 	})
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < 8; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -241,7 +254,14 @@ func TestAzureRetailPricingConcurrentCacheMisses(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	if got := p.Pricing[azureSnapshotKey().Features()].Node.Cost; got != "1.500000" {
+	if got := requests.Load(); got != workers {
+		t.Errorf("retail requests = %d, want %d", got, workers)
+	}
+	cached, ok := p.Pricing[azureSnapshotKey().Features()]
+	if !ok || cached == nil || cached.Node == nil {
+		t.Fatal("concurrent retail requests did not populate the cache")
+	}
+	if got := cached.Node.Cost; got != "1.500000" {
 		t.Fatalf("cached cost = %q, want 1.500000", got)
 	}
 }
