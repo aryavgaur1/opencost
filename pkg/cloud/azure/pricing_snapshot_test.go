@@ -233,7 +233,9 @@ func TestAzureRetailPricingConcurrentCacheMisses(t *testing.T) {
 		select {
 		case <-ready:
 		case <-time.After(10 * time.Second):
-			return nil, errors.New("timed out waiting for concurrent retail requests")
+			err := errors.New("timed out waiting for concurrent retail requests")
+			t.Error(err)
+			return nil, err
 		}
 		return azureRetailResponse(), nil
 	})
