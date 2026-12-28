@@ -1405,7 +1405,13 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 	if !ok {
 		return nil, meta, fmt.Errorf("azure: NodePricing: key is of type %T", key)
 	}
-	config, _ := az.GetConfig()
+	az.DownloadPricingDataLock.RLock()
+	config, err := az.GetConfig()
+	if err != nil {
+		az.DownloadPricingDataLock.RUnlock()
+		return nil, meta, fmt.Errorf("azure: NodePricing: getting config: %w", err)
+	}
+	currencyCode := config.CurrencyCode
 
 	slv, ok := azKey.Labels[config.SpotLabel]
 	isSpot := ok && slv == config.SpotLabelValue && config.SpotLabel != "" && config.SpotLabelValue != ""
@@ -1426,7 +1432,6 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		featureString = azKey.Features()
 	}
 
-	az.DownloadPricingDataLock.RLock()
 	cached, found := az.Pricing[featureString]
 	var cachedNode *models.Node
 	if found {
@@ -1442,7 +1447,7 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 	}
 	log.Debugf("Could not find pricing for node %s from key %s", azKey, azKey.Features())
 
-	cost, err := getRetailPrice(region, instance, config.CurrencyCode, isSpot, isWindows)
+	cost, err := getRetailPrice(region, instance, currencyCode, isSpot, isWindows)
 
 	if err != nil {
 		log.DedupedWarningf(5, "failed to retrieve retail pricing: %s", err)
@@ -1481,8 +1486,10 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 
 	log.DedupedWarningf(5, "No pricing data found for node %s from key %s", azKey, azKey.Features())
 
+	az.DownloadPricingDataLock.RLock()
 	c, err := az.GetConfig()
 	if err != nil {
+		az.DownloadPricingDataLock.RUnlock()
 		return nil, meta, fmt.Errorf("No default pricing data available")
 	}
 
@@ -1499,6 +1506,7 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		ramCost = c.RAM
 		gpuCost = c.GPU
 	}
+	az.DownloadPricingDataLock.RUnlock()
 
 	// GPU Node
 	if azKey.isValidGPUNode() {

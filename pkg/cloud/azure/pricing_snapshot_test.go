@@ -2,9 +2,11 @@ package azure
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,5 +243,91 @@ func TestAzureRetailPricingConcurrentCacheMisses(t *testing.T) {
 	wg.Wait()
 	if got := p.Pricing[azureSnapshotKey().Features()].Node.Cost; got != "1.500000" {
 		t.Fatalf("cached cost = %q, want 1.500000", got)
+	}
+}
+
+func TestAzureNodePricingConcurrentConfigRefresh(t *testing.T) {
+	for _, cached := range []bool{true, false} {
+		t.Run(strconv.FormatBool(cached), func(t *testing.T) {
+			p := azureSnapshotFixture()
+			if !cached {
+				p.Pricing = nil
+			}
+			config := p.Config.(*azureMockConfig).customPricing
+			client := cloudhttp.BoundedClient()
+			original := client.Transport
+			t.Cleanup(func() { client.Transport = original })
+			client.Transport = azurePricingTransport(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("retail pricing unavailable")
+			})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			start := make(chan struct{})
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 512; i++ {
+					p.DownloadPricingDataLock.Lock()
+					config.CurrencyCode = "EUR"
+					config.CPU = strconv.Itoa(i)
+					p.DownloadPricingDataLock.Unlock()
+					runtime.Gosched()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 128; i++ {
+					if _, _, err := p.NodePricing(azureSnapshotKey()); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			close(start)
+			wg.Wait()
+		})
+	}
+}
+
+type azureSnapshotConfigFailure struct {
+	*azureMockConfig
+	failOn int
+	calls  int
+	err    error
+}
+
+func (config *azureSnapshotConfigFailure) GetCustomPricingData() (*models.CustomPricing, error) {
+	config.calls++
+	if config.calls == config.failOn {
+		return nil, config.err
+	}
+	return config.azureMockConfig.GetCustomPricingData()
+}
+
+func TestAzureNodePricingConfigErrorsReleaseLock(t *testing.T) {
+	for _, failOn := range []int{1, 2} {
+		t.Run(strconv.Itoa(failOn), func(t *testing.T) {
+			p := azureSnapshotFixture()
+			p.Pricing = nil
+			configErr := errors.New("config unavailable")
+			p.Config = &azureSnapshotConfigFailure{azureMockConfig: p.Config.(*azureMockConfig), failOn: failOn, err: configErr}
+			client := cloudhttp.BoundedClient()
+			original := client.Transport
+			t.Cleanup(func() { client.Transport = original })
+			client.Transport = azurePricingTransport(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("retail pricing unavailable")
+			})
+			node, _, err := p.NodePricing(azureSnapshotKey())
+			if err == nil || node != nil {
+				t.Fatalf("node = %v, error = %v, want config failure", node, err)
+			}
+			if failOn == 1 && !errors.Is(err, configErr) {
+				t.Fatalf("error = %v, want wrapped config error", err)
+			}
+			if !p.DownloadPricingDataLock.TryLock() {
+				t.Fatal("config error left the pricing lock held")
+			}
+			p.DownloadPricingDataLock.Unlock()
+		})
 	}
 }
