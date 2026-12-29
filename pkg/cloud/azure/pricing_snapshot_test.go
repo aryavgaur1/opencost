@@ -165,7 +165,7 @@ func TestAzureRetailPricingKeepsConcurrentRefresh(t *testing.T) {
 			t.Error("retail request holds the pricing lock")
 			return azureRetailResponse(), nil
 		}
-		p.Pricing = map[string]*AzurePricing{azureSnapshotKey().Features(): {Node: &models.Node{Cost: "3"}}}
+		p.replacePricing(map[string]*AzurePricing{azureSnapshotKey().Features(): {Node: &models.Node{Cost: "3"}}})
 		p.DownloadPricingDataLock.Unlock()
 		return azureRetailResponse(), nil
 	})
@@ -179,6 +179,60 @@ func TestAzureRetailPricingKeepsConcurrentRefresh(t *testing.T) {
 	got.Cost = "4"
 	if p.Pricing[azureSnapshotKey().Features()].Node.Cost != "3" {
 		t.Fatal("retail result shares cached node data")
+	}
+}
+
+func TestAzureRetailPricingDoesNotCacheAfterRefresh(t *testing.T) {
+	for _, currency := range []string{"USD", "EUR"} {
+		t.Run(currency, func(t *testing.T) {
+			p := azureSnapshotFixture()
+			p.Pricing = nil
+			client := cloudhttp.BoundedClient()
+			original := client.Transport
+			t.Cleanup(func() { client.Transport = original })
+			requests := 0
+			client.Transport = azurePricingTransport(func(r *http.Request) (*http.Response, error) {
+				requests++
+				wantCurrency := currency
+				if requests == 1 {
+					wantCurrency = "USD"
+				}
+				if got := r.URL.Query().Get("currencyCode"); got != "'"+wantCurrency+"'" {
+					t.Errorf("request currency = %q, want %q", got, wantCurrency)
+				}
+				if requests == 1 {
+					if !p.DownloadPricingDataLock.TryLock() {
+						t.Error("retail request holds the pricing lock")
+						return azureRetailResponse(), nil
+					}
+					p.Config.(*azureMockConfig).customPricing.CurrencyCode = currency
+					p.replacePricing(map[string]*AzurePricing{})
+					p.DownloadPricingDataLock.Unlock()
+					return azureRetailResponse(), nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+					`{"Items":[{"skuName":"NC6","productName":"Virtual Machines","retailPrice":3}]}`))}, nil
+			})
+			key := azureSnapshotKey()
+			if _, _, err := p.NodePricing(key); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := p.Pricing[key.Features()]; ok {
+				t.Fatal("retail response populated a cache replaced during the request")
+			}
+			for i := 0; i < 2; i++ {
+				node, _, err := p.NodePricing(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if node.Cost != "3.000000" {
+					t.Fatalf("cost = %q, want 3.000000 from the current catalog request", node.Cost)
+				}
+			}
+			if requests != 2 {
+				t.Fatalf("retail requests = %d, want 2", requests)
+			}
+		})
 	}
 }
 

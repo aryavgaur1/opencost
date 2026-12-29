@@ -468,6 +468,7 @@ type Azure struct {
 	ClusterRegion           string
 
 	pricingSource                  string
+	pricingGeneration              uint64
 	rateCardPricingError           error
 	priceSheetPricingError         error
 	loadedAzureSecret              bool
@@ -1046,7 +1047,7 @@ func (az *Azure) DownloadPricingData() error {
 	tierHourly := collectManagedDiskTierHourly(allPrices)
 	removeManagedDiskTierEntries(allPrices)
 
-	az.Pricing = allPrices
+	az.replacePricing(allPrices)
 	az.managedDiskTierHourly = tierHourly
 	az.pricingSource = rateCardPricingSource
 	az.rateCardPricingError = nil
@@ -1080,7 +1081,7 @@ func (az *Azure) DownloadPricingData() error {
 			ensureDiskClassFallbacks(allPrices)
 			tierHourly := collectManagedDiskTierHourly(allPrices)
 			removeManagedDiskTierEntries(allPrices)
-			az.Pricing = allPrices
+			az.replacePricing(allPrices)
 			az.managedDiskTierHourly = tierHourly
 			az.pricingSource = priceSheetPricingSource
 			az.priceSheetPricingError = nil
@@ -1368,6 +1369,12 @@ func NewClientCredentialsConfig(clientID string, clientSecret string, tenantID s
 	}
 }
 
+// replacePricing requires DownloadPricingDataLock to be held.
+func (az *Azure) replacePricing(pricing map[string]*AzurePricing) {
+	az.Pricing = pricing
+	az.pricingGeneration++
+}
+
 func (az *Azure) addPricing(features string, azurePricing *AzurePricing) {
 	if az.Pricing == nil {
 		az.Pricing = map[string]*AzurePricing{}
@@ -1412,6 +1419,7 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		return nil, meta, fmt.Errorf("azure: NodePricing: getting config: %w", err)
 	}
 	currencyCode := config.CurrencyCode
+	pricingGeneration := az.pricingGeneration
 
 	slv, ok := azKey.Labels[config.SpotLabel]
 	isSpot := ok && slv == config.SpotLabelValue && config.SpotLabel != "" && config.SpotLabelValue != ""
@@ -1474,7 +1482,7 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		// A refresh may have populated this key while the retail request ran.
 		if current, ok := az.Pricing[featureString]; ok {
 			node = cloneNodePricing(current.Node)
-		} else {
+		} else if pricingGeneration == az.pricingGeneration {
 			az.addPricing(featureString, &AzurePricing{Node: cloneNodePricing(node)})
 		}
 		az.DownloadPricingDataLock.Unlock()
