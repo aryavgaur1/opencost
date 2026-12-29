@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -468,7 +467,6 @@ type Azure struct {
 	ClusterRegion           string
 
 	pricingSource                  string
-	pricingGeneration              uint64
 	rateCardPricingError           error
 	priceSheetPricingError         error
 	loadedAzureSecret              bool
@@ -481,48 +479,7 @@ type Azure struct {
 // The summary represents what was _parsed_ from the pricing source, not
 // everything that was _available_ in the pricing source.
 func (az *Azure) PricingSourceSummary() interface{} {
-	return az.pricingSnapshot()
-}
-
-func cloneNodePricing(node *models.Node) *models.Node {
-	if node == nil {
-		return nil
-	}
-	result := *node
-	if node.Reserved != nil {
-		reserved := *node.Reserved
-		result.Reserved = &reserved
-	}
-	return &result
-}
-
-func clonePVPricing(pv *models.PV) *models.PV {
-	if pv == nil {
-		return nil
-	}
-	result := *pv
-	result.Parameters = maps.Clone(pv.Parameters)
-	return &result
-}
-
-func (az *Azure) pricingSnapshot() map[string]*AzurePricing {
-	az.DownloadPricingDataLock.RLock()
-	defer az.DownloadPricingDataLock.RUnlock()
-	if az.Pricing == nil {
-		return nil
-	}
-	pricing := make(map[string]*AzurePricing, len(az.Pricing))
-	for key, value := range az.Pricing {
-		if value == nil {
-			pricing[key] = nil
-			continue
-		}
-		record := *value
-		record.Node = cloneNodePricing(value.Node)
-		record.PV = clonePVPricing(value.PV)
-		pricing[key] = &record
-	}
-	return pricing
+	return az.Pricing
 }
 
 // azureWindowsOS is the node OS label value that identifies a Windows node and
@@ -1047,7 +1004,7 @@ func (az *Azure) DownloadPricingData() error {
 	tierHourly := collectManagedDiskTierHourly(allPrices)
 	removeManagedDiskTierEntries(allPrices)
 
-	az.replacePricing(allPrices)
+	az.Pricing = allPrices
 	az.managedDiskTierHourly = tierHourly
 	az.pricingSource = rateCardPricingSource
 	az.rateCardPricingError = nil
@@ -1081,7 +1038,7 @@ func (az *Azure) DownloadPricingData() error {
 			ensureDiskClassFallbacks(allPrices)
 			tierHourly := collectManagedDiskTierHourly(allPrices)
 			removeManagedDiskTierEntries(allPrices)
-			az.replacePricing(allPrices)
+			az.Pricing = allPrices
 			az.managedDiskTierHourly = tierHourly
 			az.pricingSource = priceSheetPricingSource
 			az.priceSheetPricingError = nil
@@ -1369,12 +1326,6 @@ func NewClientCredentialsConfig(clientID string, clientSecret string, tenantID s
 	}
 }
 
-// replacePricing requires DownloadPricingDataLock to be held.
-func (az *Azure) replacePricing(pricing map[string]*AzurePricing) {
-	az.Pricing = pricing
-	az.pricingGeneration++
-}
-
 func (az *Azure) addPricing(features string, azurePricing *AzurePricing) {
 	if az.Pricing == nil {
 		az.Pricing = map[string]*AzurePricing{}
@@ -1401,25 +1352,23 @@ func (az *Azure) RefreshCustomPricing() error {
 
 // AllNodePricing returns the Azure pricing objects stored
 func (az *Azure) AllNodePricing() (interface{}, error) {
-	return az.pricingSnapshot(), nil
+	az.DownloadPricingDataLock.RLock()
+	defer az.DownloadPricingDataLock.RUnlock()
+	return az.Pricing, nil
 }
 
 // NodePricing returns Azure pricing data for a single node
 func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetadata, error) {
+	az.DownloadPricingDataLock.RLock()
+	defer az.DownloadPricingDataLock.RUnlock()
+
 	meta := models.PricingMetadata{}
 
 	azKey, ok := key.(*azureKey)
 	if !ok {
 		return nil, meta, fmt.Errorf("azure: NodePricing: key is of type %T", key)
 	}
-	az.DownloadPricingDataLock.RLock()
-	config, err := az.GetConfig()
-	if err != nil {
-		az.DownloadPricingDataLock.RUnlock()
-		return nil, meta, fmt.Errorf("azure: NodePricing: getting config: %w", err)
-	}
-	currencyCode := config.CurrencyCode
-	pricingGeneration := az.pricingGeneration
+	config, _ := az.GetConfig()
 
 	slv, ok := azKey.Labels[config.SpotLabel]
 	isSpot := ok && slv == config.SpotLabelValue && config.SpotLabel != "" && config.SpotLabelValue != ""
@@ -1440,22 +1389,19 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		featureString = azKey.Features()
 	}
 
-	cached, found := az.Pricing[featureString]
-	var cachedNode *models.Node
-	if found {
-		cachedNode = cloneNodePricing(cached.Node)
-	}
-	az.DownloadPricingDataLock.RUnlock()
-	if found {
-		log.Debugf("Returning pricing for node %s: %+v from key %s", azKey, cachedNode, azKey.Features())
-		if azKey.isValidGPUNode() {
-			cachedNode.GPU = azKey.GetGPUCount()
+	if az.Pricing != nil {
+		if n, ok := az.Pricing[featureString]; ok {
+			log.Debugf("Returning pricing for node %s: %+v from key %s", azKey, n, azKey.Features())
+			if azKey.isValidGPUNode() {
+				n.Node.GPU = azKey.GetGPUCount()
+			}
+			return n.Node, meta, nil
+		} else {
+			log.Debugf("Could not find pricing for node %s from key %s", azKey, azKey.Features())
 		}
-		return cachedNode, meta, nil
 	}
-	log.Debugf("Could not find pricing for node %s from key %s", azKey, azKey.Features())
 
-	cost, err := getRetailPrice(region, instance, currencyCode, isSpot, isWindows)
+	cost, err := getRetailPrice(region, instance, config.CurrencyCode, isSpot, isWindows)
 
 	if err != nil {
 		log.DedupedWarningf(5, "failed to retrieve retail pricing: %s", err)
@@ -1478,26 +1424,16 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 			}
 		}
 
-		az.DownloadPricingDataLock.Lock()
-		// A refresh may have populated this key while the retail request ran.
-		if current, ok := az.Pricing[featureString]; ok {
-			node = cloneNodePricing(current.Node)
-		} else if pricingGeneration == az.pricingGeneration {
-			az.addPricing(featureString, &AzurePricing{Node: cloneNodePricing(node)})
-		}
-		az.DownloadPricingDataLock.Unlock()
-		if azKey.isValidGPUNode() {
-			node.GPU = gpu
-		}
+		az.addPricing(featureString, &AzurePricing{
+			Node: node,
+		})
 		return node, meta, nil
 	}
 
 	log.DedupedWarningf(5, "No pricing data found for node %s from key %s", azKey, azKey.Features())
 
-	az.DownloadPricingDataLock.RLock()
 	c, err := az.GetConfig()
 	if err != nil {
-		az.DownloadPricingDataLock.RUnlock()
 		return nil, meta, fmt.Errorf("No default pricing data available")
 	}
 
@@ -1514,7 +1450,6 @@ func (az *Azure) NodePricing(key models.Key) (*models.Node, models.PricingMetada
 		ramCost = c.RAM
 		gpuCost = c.GPU
 	}
-	az.DownloadPricingDataLock.RUnlock()
 
 	// GPU Node
 	if azKey.isValidGPUNode() {
@@ -2080,8 +2015,7 @@ func (az *Azure) PVPricing(pvk models.PVKey) (*models.PV, error) {
 	defer az.DownloadPricingDataLock.RUnlock()
 
 	if key, ok := pvk.(*azurePvKey); ok {
-		pricing, err := az.pvPricingFromAzureKey(key)
-		return clonePVPricing(pricing), err
+		return az.pvPricingFromAzureKey(key)
 	}
 
 	pricing, ok := az.Pricing[pvk.Features()]
@@ -2089,7 +2023,7 @@ func (az *Azure) PVPricing(pvk models.PVKey) (*models.PV, error) {
 		log.Debugf("Persistent Volume pricing not found for %s: %s", pvk.GetStorageClass(), pvk.Features())
 		return &models.PV{}, nil
 	}
-	return clonePVPricing(pricing.PV), nil
+	return pricing.PV, nil
 }
 
 // pvPricingFromAzureKey returns an effective $/GiB-hour rate for the PV.
